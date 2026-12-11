@@ -4,6 +4,7 @@ import { Counter, Rate, Trend } from 'k6/metrics';
 
 const vus = Number(__ENV.VUS || 2);
 const iterationsPerVu = Number(__ENV.ITERATIONS || 100);
+const batchSize = Number(__ENV.BATCH_SIZE || 100);
 
 export const options = {
   scenarios: {
@@ -22,7 +23,7 @@ const keyPrefix = __ENV.KEY_PREFIX || `zetdb-k6-${Date.now()}`;
 const preseeded = __ENV.PRESEEDED === '1';
 const selectedCommand = (__ENV.COMMAND || 'PING').toUpperCase();
 const metricCommand = selectedCommand.toLowerCase();
-const responseLatency = new Trend(`zetdb_${metricCommand}_latency_ms`, true);
+const batchLatency = new Trend(`zetdb_${metricCommand}_batch_latency_ms`, true);
 const operations = new Counter(`zetdb_${metricCommand}_operations`);
 const responseErrors = new Rate(`zetdb_${metricCommand}_errors`);
 
@@ -94,6 +95,11 @@ async function connect() {
       await socket.write(frame);
       return response;
     },
+    async pipeline(frames) {
+      const responses = frames.map(() => new Promise((resolve, reject) => waiters.push({ resolve, reject })));
+      await socket.write(frames.join(''));
+      return Promise.all(responses);
+    },
   };
 }
 
@@ -105,7 +111,7 @@ export async function setup() {
   if ((selectedCommand !== 'GET' && selectedCommand !== 'DEL') || preseeded) return { keyPrefix };
 
   const client = await connect();
-  const count = vus * iterationsPerVu;
+  const count = vus * iterationsPerVu * batchSize;
   try {
     for (let index = 1; index <= count; index += 1) {
       await client.request(resp(['SET', `${keyPrefix}-${index}`, 'v']));
@@ -117,35 +123,44 @@ export async function setup() {
 }
 
 export default async function (data) {
-  operations.add(1);
   const started = Date.now();
-  let ok = false;
   let client;
+  const frames = [];
+  const expected = [];
+  for (let offset = 0; offset < batchSize; offset += 1) {
+    const index = (__VU - 1) * iterationsPerVu * batchSize + __ITER * batchSize + offset + 1;
+    const key = `${data.keyPrefix}-${index}`;
+    let args;
+    let response;
+    switch (selectedCommand) {
+      case 'PING': args = ['PING']; response = '+PONG\r\n'; break;
+      case 'SET': args = ['SET', key, 'v']; response = '+OK\r\n'; break;
+      case 'GET': args = ['GET', key]; response = '$1\r\nv\r\n'; break;
+      case 'DEL': args = ['DEL', key]; response = ':1\r\n'; break;
+    }
+    frames.push(resp(args));
+    expected.push(response);
+  }
+  operations.add(batchSize);
   try {
     client = await connect();
-    const key = `${data.keyPrefix}-${(__VU - 1) * iterationsPerVu + __ITER + 1}`;
-    const value = 'v';
-    let args;
-    let expected;
-    switch (selectedCommand) {
-      case 'PING': args = ['PING']; expected = '+PONG\r\n'; break;
-      case 'SET': args = ['SET', key, value]; expected = '+OK\r\n'; break;
-      case 'GET': args = ['GET', key]; expected = '$1\r\nv\r\n'; break;
-      case 'DEL': args = ['DEL', key]; expected = ':1\r\n'; break;
+    const actual = await client.pipeline(frames);
+    for (let index = 0; index < actual.length; index += 1) {
+      const ok = check(actual[index], { [`RESP ${selectedCommand}`]: (response) => response === expected[index] });
+      responseErrors.add(ok ? 0 : 1);
     }
-    const actual = await request(client, args);
-    ok = check(actual, { [`RESP ${selectedCommand}`]: (response) => response === expected });
+  } catch (_) {
+    for (let index = 0; index < batchSize; index += 1) responseErrors.add(1);
   } finally {
     if (client) client.close();
-    responseLatency.add(Date.now() - started);
-    responseErrors.add(ok ? 0 : 1);
+    batchLatency.add(Date.now() - started);
   }
 }
 
 export async function teardown(data) {
   if (selectedCommand !== 'GET' || preseeded) return;
   const client = await connect();
-  const count = vus * iterationsPerVu;
+  const count = vus * iterationsPerVu * batchSize;
   try {
     for (let index = 1; index <= count; index += 1) {
       await client.request(resp(['DEL', `${data.keyPrefix}-${index}`]));
