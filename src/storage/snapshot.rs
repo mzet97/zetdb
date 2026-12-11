@@ -9,23 +9,20 @@ use crate::storage::dashmap_engine::DashMapEngine;
 use crate::storage::engine::KvEngine;
 
 const MAGIC: &[u8; 4] = b"ZDB1";
-const VERSION: u8 = 1;
+const LEGACY_VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const HEADER_SIZE: usize = 4 + 1 + 1 + 4 + 8; // magic + version + flags + count + timestamp
 const CRC_SIZE: usize = 4;
 
 /// Memory-mapped file for fast snapshot loading.
 /// Uses memmap2 for cross-platform memory mapping.
-fn mmap_file(path: &str) -> io::Result<&'static [u8]> {
+fn mmap_file(path: &str) -> io::Result<memmap2::Mmap> {
     use memmap2::Mmap;
 
     let file = fs::File::open(path)?;
-    let mmap = unsafe { Mmap::map(&file)? };
-
-    // Leak the mmap to keep it alive for the lifetime of the program
-    // This is safe because we only read from it and it's immutable
-    let ptr = Box::into_raw(Box::new(mmap));
-    let slice = unsafe { (*ptr).as_ref() };
-    Ok(slice)
+    // SAFETY: snapshot writers replace files with temp-file renames instead of
+    // mutating the mapped inode, so this read-only mapping remains stable.
+    unsafe { Mmap::map(&file) }
 }
 
 /// Helper: read a u16 little-endian from `data` at `pos`, advance `pos` by 2.
@@ -97,7 +94,12 @@ pub fn dump_snapshot(engine: &DashMapEngine, path: &str) -> Result<usize, io::Er
         buf.extend_from_slice(key_bytes);
         buf.extend_from_slice(&(value.len() as u32).to_le_bytes());
         buf.extend_from_slice(value);
-        buf.extend_from_slice(&ttl_ms.to_le_bytes());
+        let expires_at_unix_ms = if ttl_ms >= 0 {
+            (timestamp as i64).saturating_add(ttl_ms)
+        } else {
+            -1
+        };
+        buf.extend_from_slice(&expires_at_unix_ms.to_le_bytes());
     });
 
     // Fill count in header
@@ -162,11 +164,12 @@ pub fn load_snapshot(engine: &DashMapEngine, path: &str) -> Result<usize, io::Er
         ));
     }
 
-    // Verify version
-    if data[4] != VERSION {
+    // Version 1 stores remaining TTL; version 2 stores absolute Unix expiry.
+    let version = data[4];
+    if version != LEGACY_VERSION && version != VERSION {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("unsupported snapshot version: {}", data[4]),
+            format!("unsupported snapshot version: {version}"),
         ));
     }
 
@@ -212,7 +215,9 @@ pub fn load_snapshot(engine: &DashMapEngine, path: &str) -> Result<usize, io::Er
             );
             break;
         }
-        let key = String::from_utf8_lossy(&data[pos..pos + key_len]).into_owned();
+        let key = std::str::from_utf8(&data[pos..pos + key_len])
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "snapshot key is not UTF-8"))?
+            .to_owned();
         pos += key_len;
 
         // Value
@@ -252,10 +257,21 @@ pub fn load_snapshot(engine: &DashMapEngine, path: &str) -> Result<usize, io::Er
             }
         };
 
-        let expires_at = if ttl_ms > 0 {
-            Some(Instant::now() + Duration::from_millis(ttl_ms as u64))
-        } else {
+        let expires_at = if version == LEGACY_VERSION {
+            (ttl_ms > 0).then(|| Instant::now() + Duration::from_millis(ttl_ms as u64))
+        } else if ttl_ms == -1 {
             None
+        } else {
+            let now_unix_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+                .min(i64::MAX as u128) as i64;
+            let remaining_ms = ttl_ms.saturating_sub(now_unix_ms);
+            if remaining_ms <= 0 {
+                continue;
+            }
+            Some(Instant::now() + Duration::from_millis(remaining_ms as u64))
         };
 
         if let Err(e) = engine.set(
@@ -361,6 +377,54 @@ mod tests {
         let entry = engine2.get("ttl_key").unwrap().unwrap();
         assert_eq!(entry.data, Bytes::from("val"));
         assert!(entry.expires_at.is_some());
+    }
+
+    #[test]
+    fn ttl_expires_while_the_snapshot_is_offline() {
+        let path = temp_path("ttl_elapsed_offline");
+        ensure_dir(&path);
+        let _ = fs::remove_file(&path);
+
+        let engine = DashMapEngine::new();
+        engine
+            .set(
+                "short_lived".into(),
+                ValueEntry::with_ttl(Bytes::from("value"), Duration::from_millis(40)),
+            )
+            .unwrap();
+        dump_snapshot(&engine, &path).unwrap();
+
+        std::thread::sleep(Duration::from_millis(80));
+        let restored = DashMapEngine::new();
+        load_snapshot(&restored, &path).unwrap();
+        assert!(restored.get("short_lived").unwrap().is_none());
+    }
+
+    #[test]
+    fn legacy_v1_snapshot_still_loads_remaining_ttl() {
+        let path = temp_path("legacy_v1_ttl");
+        ensure_dir(&path);
+        let _ = fs::remove_file(&path);
+
+        let mut data = Vec::new();
+        data.extend_from_slice(MAGIC);
+        data.push(LEGACY_VERSION);
+        data.push(0);
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(&0u64.to_le_bytes());
+        data.extend_from_slice(&3u16.to_le_bytes());
+        data.extend_from_slice(b"key");
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(b"v");
+        data.extend_from_slice(&60_000i64.to_le_bytes());
+        let crc = crc32fast::hash(&data);
+        data.extend_from_slice(&crc.to_le_bytes());
+        fs::write(&path, data).unwrap();
+
+        let restored = DashMapEngine::new();
+        assert_eq!(load_snapshot(&restored, &path).unwrap(), 1);
+        assert_eq!(restored.get("key").unwrap().unwrap().data, Bytes::from("v"));
+        assert!(restored.ttl_secs("key") > 0);
     }
 
     #[test]

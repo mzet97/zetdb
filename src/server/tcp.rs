@@ -280,6 +280,7 @@ mod tests {
             bind_addr: "127.0.0.1".into(),
             port,
             read_timeout_secs: 1,
+            write_timeout_secs: 0,
             ..Default::default()
         };
         let engine = Arc::new(DashMapEngine::new());
@@ -305,6 +306,40 @@ mod tests {
                 "Expected connection closed after timeout"
             );
         }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fast_path_preserves_commands_ttl_and_utf8_safety() {
+        let port = find_available_port();
+        let config = Config {
+            bind_addr: "127.0.0.1".into(),
+            port,
+            write_timeout_secs: 0,
+            ..Default::default()
+        };
+        let engine = Arc::new(DashMapEngine::new());
+        let server = tokio::spawn(async move {
+            let _ = run_server(config, engine, None).await;
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let mut client = TestClient::connect(&format!("127.0.0.1:{port}")).await;
+        assert_eq!(client.command("SET expiring value EX 1").await, "+OK\r\n");
+        assert_eq!(client.command("GET expiring").await, "+value\r\n");
+        assert_eq!(client.command("MSET a 1 b 2").await, "+OK\r\n");
+        assert_eq!(client.command("MGET a b").await, "1 2\r\n");
+        assert_eq!(client.command("INCR a").await, ":2\r\n");
+        assert_eq!(client.command("EXISTS a").await, ":1\r\n");
+
+        client.writer.write_all(b"GET \xff\r\n").await.unwrap();
+        let mut line = String::new();
+        client.reader.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("-ERR syntax"));
+
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert_eq!(client.command("GET expiring").await, "$-1\r\n");
 
         server.abort();
     }

@@ -86,16 +86,13 @@ async fn handle_session_fast(
     engine: Arc<DashMapEngine>,
     read_timeout: Duration,
 ) {
-    let _read_timeout = read_timeout; // Keep for API compatibility
     let mut read_buf = BytesMut::with_capacity(INITIAL_BUF);
     let mut write_buf = BytesMut::with_capacity(INITIAL_BUF);
 
     loop {
-        // Read data into buffer - no timeout in fast path for benchmark
-        match reader.read_buf(&mut read_buf).await {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(_) => break,
+        match tokio::time::timeout(read_timeout, reader.read_buf(&mut read_buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(_)) => {}
         };
 
         // Safety: prevent OOM from misbehaving clients
@@ -243,6 +240,11 @@ async fn handle_session_full(
                             None
                         };
 
+                        let _aof_operation = match (&aof_entry, &aof) {
+                            (Some(_), Some(aof_writer)) => Some(aof_writer.operation_guard().await),
+                            _ => None,
+                        };
+
                         let cmd_type = if metrics_enabled {
                             Some(command.command_type())
                         } else {
@@ -269,8 +271,8 @@ async fn handle_session_full(
                         if let (Some(entry), Some(ref aof_writer), true) =
                             (aof_entry, &aof, response.is_success())
                         {
-                            if aof_writer.append_raw(&entry).await.is_err() {
-                                // Silently ignore AOF errors in production
+                            if let Err(e) = aof_writer.append_raw(&entry).await {
+                                log::error!("failed to append command to AOF: {e}");
                             }
                         }
 
@@ -307,6 +309,11 @@ async fn handle_session_full(
                             None
                         };
 
+                        let _aof_operation = match (&aof_entry, &aof) {
+                            (Some(_), Some(aof_writer)) => Some(aof_writer.operation_guard().await),
+                            _ => None,
+                        };
+
                         let cmd_type = if metrics_enabled {
                             Some(command.command_type())
                         } else {
@@ -318,8 +325,21 @@ async fn handle_session_full(
                         // Now advance buffer after borrowing is done
                         read_buf.advance(consumed);
 
-                        // Use direct buffer dispatch (avoids Response enum allocation)
-                        dispatch_to_buffer(engine.as_ref(), owned_command, &mut write_buf, false);
+                        let aof_success = if aof_entry.is_some() {
+                            let response = dispatch(engine.as_ref(), owned_command);
+                            let success = response.is_success();
+                            write_response(response, &mut write_buf, false);
+                            Some(success)
+                        } else {
+                            // Use direct buffer dispatch when persistence needs no result check.
+                            dispatch_to_buffer(
+                                engine.as_ref(),
+                                owned_command,
+                                &mut write_buf,
+                                false,
+                            );
+                            None
+                        };
 
                         // Metrics tracking after dispatch
                         if let Some(ct) = cmd_type {
@@ -330,11 +350,16 @@ async fn handle_session_full(
                                 // Since we don't have the response, we skip hit/miss tracking
                                 // This is a trade-off for performance
                             }
+                            if aof_success == Some(false) {
+                                m.record_error();
+                            }
                         }
 
-                        if let (Some(entry), Some(ref aof_writer), true) = (aof_entry, &aof, true) {
-                            if aof_writer.append_raw(&entry).await.is_err() {
-                                // Silently ignore AOF errors in production
+                        if let (Some(entry), Some(ref aof_writer), Some(true)) =
+                            (aof_entry, &aof, aof_success)
+                        {
+                            if let Err(e) = aof_writer.append_raw(&entry).await {
+                                log::error!("failed to append command to AOF: {e}");
                             }
                         }
                     }

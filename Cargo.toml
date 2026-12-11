@@ -1,6 +1,6 @@
 [package]
 name = "zetdb"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "High-performance in-memory key-value store inspired by Redis, implemented in Rust"
 license = "MIT"
@@ -8,7 +8,7 @@ repository = "https://github.com/mzet97/zetdb"
 readme = "README.md"
 keywords = ["redis", "kv-store", "database", "in-memory", "async"]
 categories = ["database-implementations", "network-programming"]
-exclude = ["docs/", "target/", ".github/", "benches/"]
+exclude = ["docs/", "target/", ".github/", "benches/", "benchmarks/"]
 
 [lib]
 name = "zetdb"

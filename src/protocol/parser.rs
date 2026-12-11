@@ -126,7 +126,7 @@ fn parse_get_bytes(rest: &[u8]) -> Result<Command, ParseError> {
         ));
     }
     Ok(Command::Get {
-        key: bytes_to_string(key),
+        key: bytes_to_string(key)?,
     })
 }
 
@@ -160,7 +160,7 @@ fn parse_set_bytes(rest: &[u8]) -> Result<Command, ParseError> {
     };
 
     Ok(Command::Set {
-        key: bytes_to_string(key),
+        key: bytes_to_string(key)?,
         value: Bytes::copy_from_slice(value),
         ttl,
     })
@@ -179,10 +179,12 @@ fn parse_ttl_option(input: &[u8]) -> Result<Option<std::time::Duration>, ParseEr
                 "SET EX: unexpected extra arguments".into(),
             ));
         }
-        let secs: u64 = bytes_to_string(val)
+        let secs: u64 = bytes_to_string(val)?
             .parse()
             .map_err(|_| ParseError::SyntaxError("SET EX: expected integer seconds".into()))?;
-        Ok(Some(std::time::Duration::from_secs(secs)))
+        let ttl = std::time::Duration::from_secs(secs);
+        validate_ttl(ttl)?;
+        Ok(Some(ttl))
     } else if eq_ignore_ascii_case(opt, b"PX") {
         let (val, trailing) = split_first_word(rest);
         let trailing = trim(trailing);
@@ -191,10 +193,12 @@ fn parse_ttl_option(input: &[u8]) -> Result<Option<std::time::Duration>, ParseEr
                 "SET PX: unexpected extra arguments".into(),
             ));
         }
-        let millis: u64 = bytes_to_string(val)
+        let millis: u64 = bytes_to_string(val)?
             .parse()
             .map_err(|_| ParseError::SyntaxError("SET PX: expected integer milliseconds".into()))?;
-        Ok(Some(std::time::Duration::from_millis(millis)))
+        let ttl = std::time::Duration::from_millis(millis);
+        validate_ttl(ttl)?;
+        Ok(Some(ttl))
     } else {
         Err(ParseError::SyntaxError(format!(
             "SET: unknown option '{}'",
@@ -218,7 +222,7 @@ fn parse_del_bytes(rest: &[u8]) -> Result<Command, ParseError> {
         ));
     }
     Ok(Command::Del {
-        key: bytes_to_string(key),
+        key: bytes_to_string(key)?,
     })
 }
 
@@ -237,7 +241,7 @@ fn parse_incr_bytes(rest: &[u8]) -> Result<Command, ParseError> {
         ));
     }
     Ok(Command::Incr {
-        key: bytes_to_string(key),
+        key: bytes_to_string(key)?,
     })
 }
 
@@ -264,7 +268,7 @@ where
             "{cmd_name} requires exactly 1 argument: {cmd_name} <key>"
         )));
     }
-    Ok(constructor(bytes_to_string(key)))
+    Ok(constructor(bytes_to_string(key)?))
 }
 
 fn parse_expire_bytes(rest: &[u8]) -> Result<Command, ParseError> {
@@ -293,11 +297,12 @@ fn parse_expire_bytes(rest: &[u8]) -> Result<Command, ParseError> {
             "EXPIRE requires exactly 2 arguments: EXPIRE <key> <seconds>".into(),
         ));
     }
-    let seconds: u64 = bytes_to_string(secs).parse().map_err(|_| {
+    let seconds: u64 = bytes_to_string(secs)?.parse().map_err(|_| {
         ParseError::SyntaxError("EXPIRE: seconds must be a positive integer".into())
     })?;
+    validate_ttl(std::time::Duration::from_secs(seconds))?;
     Ok(Command::Expire {
-        key: bytes_to_string(key),
+        key: bytes_to_string(key)?,
         seconds,
     })
 }
@@ -319,7 +324,7 @@ fn parse_mget_bytes(rest: &[u8]) -> Result<Command, ParseError> {
             break;
         }
         let (key, rest) = split_first_word(remaining);
-        keys.push(bytes_to_string(key));
+        keys.push(bytes_to_string(key)?);
         remaining = rest;
     }
     if keys.is_empty() {
@@ -355,7 +360,7 @@ fn parse_mset_bytes(rest: &[u8]) -> Result<Command, ParseError> {
             ));
         }
         let (value, rest) = split_first_word(remaining);
-        pairs.push((bytes_to_string(key), Bytes::copy_from_slice(value)));
+        pairs.push((bytes_to_string(key)?, Bytes::copy_from_slice(value)));
         remaining = rest;
     }
     if pairs.is_empty() {
@@ -444,7 +449,7 @@ fn parse_resp_frame(buf: &[u8]) -> Result<FrameResult, ParseError> {
         return Ok(FrameResult::Complete {
             consumed: pos,
             command: Command::Get {
-                key: bytes_to_string(key_data),
+                key: bytes_to_string(key_data)?,
             },
         });
     }
@@ -482,12 +487,12 @@ fn parse_resp_frame(buf: &[u8]) -> Result<FrameResult, ParseError> {
             pos += n;
 
             if eq_ignore_ascii_case(opt_data, b"EX") {
-                let secs: u64 = bytes_to_string(int_data)
+                let secs: u64 = bytes_to_string(int_data)?
                     .parse()
                     .map_err(|_| ParseError::SyntaxError("SET EX: expected integer".into()))?;
                 ttl = Some(std::time::Duration::from_secs(secs));
             } else if eq_ignore_ascii_case(opt_data, b"PX") {
-                let ms: u64 = bytes_to_string(int_data)
+                let ms: u64 = bytes_to_string(int_data)?
                     .parse()
                     .map_err(|_| ParseError::SyntaxError("SET PX: expected integer".into()))?;
                 ttl = Some(std::time::Duration::from_millis(ms));
@@ -520,7 +525,7 @@ fn parse_resp_frame(buf: &[u8]) -> Result<FrameResult, ParseError> {
         return Ok(FrameResult::Complete {
             consumed: pos,
             command: Command::Set {
-                key: bytes_to_string(key_data),
+                key: bytes_to_string(key_data)?,
                 value: Bytes::copy_from_slice(val_data),
                 ttl,
             },
@@ -540,7 +545,7 @@ fn parse_resp_frame(buf: &[u8]) -> Result<FrameResult, ParseError> {
         return Ok(FrameResult::Complete {
             consumed: pos,
             command: Command::Del {
-                key: bytes_to_string(key_data),
+                key: bytes_to_string(key_data)?,
             },
         });
     }
@@ -558,7 +563,7 @@ fn parse_resp_frame(buf: &[u8]) -> Result<FrameResult, ParseError> {
         return Ok(FrameResult::Complete {
             consumed: pos,
             command: Command::Incr {
-                key: bytes_to_string(key_data),
+                key: bytes_to_string(key_data)?,
             },
         });
     }
@@ -576,7 +581,7 @@ fn parse_resp_frame(buf: &[u8]) -> Result<FrameResult, ParseError> {
         return Ok(FrameResult::Complete {
             consumed: pos,
             command: Command::Exists {
-                key: bytes_to_string(key_data),
+                key: bytes_to_string(key_data)?,
             },
         });
     }
@@ -594,7 +599,7 @@ fn parse_resp_frame(buf: &[u8]) -> Result<FrameResult, ParseError> {
         return Ok(FrameResult::Complete {
             consumed: pos,
             command: Command::Ttl {
-                key: bytes_to_string(key_data),
+                key: bytes_to_string(key_data)?,
             },
         });
     }
@@ -614,13 +619,13 @@ fn parse_resp_frame(buf: &[u8]) -> Result<FrameResult, ParseError> {
             None => return Ok(FrameResult::Incomplete),
         };
         pos += n;
-        let seconds: u64 = bytes_to_string(secs_data).parse().map_err(|_| {
+        let seconds: u64 = bytes_to_string(secs_data)?.parse().map_err(|_| {
             ParseError::SyntaxError("EXPIRE: seconds must be a positive integer".into())
         })?;
         return Ok(FrameResult::Complete {
             consumed: pos,
             command: Command::Expire {
-                key: bytes_to_string(key_data),
+                key: bytes_to_string(key_data)?,
                 seconds,
             },
         });
@@ -650,7 +655,7 @@ fn parse_resp_frame(buf: &[u8]) -> Result<FrameResult, ParseError> {
                 None => return Ok(FrameResult::Incomplete),
             };
             pos += n;
-            keys.push(bytes_to_string(key_data));
+            keys.push(bytes_to_string(key_data)?);
         }
         return Ok(FrameResult::Complete {
             consumed: pos,
@@ -676,7 +681,7 @@ fn parse_resp_frame(buf: &[u8]) -> Result<FrameResult, ParseError> {
                 None => return Ok(FrameResult::Incomplete),
             };
             pos += n;
-            pairs.push((bytes_to_string(key_data), Bytes::copy_from_slice(val_data)));
+            pairs.push((bytes_to_string(key_data)?, Bytes::copy_from_slice(val_data)));
         }
         return Ok(FrameResult::Complete {
             consumed: pos,
@@ -684,7 +689,9 @@ fn parse_resp_frame(buf: &[u8]) -> Result<FrameResult, ParseError> {
         });
     }
 
-    Err(ParseError::UnknownCommand(bytes_to_string(verb)))
+    Err(ParseError::UnknownCommand(
+        String::from_utf8_lossy(verb).into_owned(),
+    ))
 }
 
 /// Parse a RESP integer line like `*3\r\n` or `$5\r\n`.
@@ -798,9 +805,19 @@ pub fn eq_ignore_ascii_case(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y))
 }
 
-fn bytes_to_string(b: &[u8]) -> String {
-    // SAFETY: keys in our protocol are always valid UTF-8 (delimited by \r\n, no null bytes)
-    unsafe { String::from_utf8_unchecked(b.to_vec()) }
+fn bytes_to_string(b: &[u8]) -> Result<String, ParseError> {
+    std::str::from_utf8(b)
+        .map(str::to_owned)
+        .map_err(|_| ParseError::SyntaxError("arguments must be valid UTF-8".into()))
+}
+
+fn validate_ttl(ttl: std::time::Duration) -> Result<(), ParseError> {
+    if std::time::Instant::now().checked_add(ttl).is_none()
+        || std::time::SystemTime::now().checked_add(ttl).is_none()
+    {
+        return Err(ParseError::SyntaxError("TTL is too large".into()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -854,6 +871,14 @@ mod tests {
             }
             other => panic!("Expected Set, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn set_rejects_ttl_outside_instant_range() {
+        assert!(matches!(
+            parse_bytes(b"SET key value EX 18446744073709551615"),
+            Err(ParseError::SyntaxError(_))
+        ));
     }
 
     #[test]
@@ -981,6 +1006,20 @@ mod tests {
     fn parse_bytes_empty() {
         assert_eq!(parse_bytes(b""), Err(ParseError::EmptyCommand));
         assert_eq!(parse_bytes(b"   \r\n"), Err(ParseError::EmptyCommand));
+    }
+
+    #[test]
+    fn invalid_utf8_keys_are_rejected() {
+        assert!(matches!(
+            parse_bytes(b"GET \xff"),
+            Err(ParseError::SyntaxError(_))
+        ));
+
+        let resp = b"*2\r\n$3\r\nGET\r\n$1\r\n\xff\r\n";
+        assert!(matches!(
+            try_parse_frame(resp),
+            Err(ParseError::SyntaxError(_))
+        ));
     }
 
     #[test]

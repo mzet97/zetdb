@@ -77,7 +77,8 @@ impl Command {
     /// Serialize to AOF binary format. Returns None for read-only commands.
     ///
     /// Format per command type:
-    /// - SET: [0x01] [key_len:u16 LE] [key] [val_len:u32 LE] [value] [ttl_ms:i64 LE]
+    /// - SET: [0x01] [key_len:u16 LE] [key] [val_len:u32 LE] [value] [-1:i64]
+    /// - SET with TTL: [0x07] [key_len:u16 LE] [key] [val_len:u32 LE] [value] [expires_at_unix_ms:i64 LE]
     /// - DEL: [0x02] [key_len:u16 LE] [key]
     /// - INCR: [0x03] [key_len:u16 LE] [key]
     /// - EXPIRE: [0x04] [key_len:u16 LE] [key] [seconds:u64 LE]
@@ -88,16 +89,23 @@ impl Command {
             Command::Set { key, value, ttl } => {
                 let key_bytes = key.as_bytes();
                 let mut buf = Vec::with_capacity(1 + 2 + key_bytes.len() + 4 + value.len() + 8);
-                buf.push(0x01);
+                let expires_at_unix_ms = ttl.and_then(|duration| {
+                    std::time::SystemTime::now()
+                        .checked_add(duration)?
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()
+                        .map(|expires| expires.as_millis().min(i64::MAX as u128) as i64)
+                });
+                buf.push(if expires_at_unix_ms.is_some() {
+                    0x07
+                } else {
+                    0x01
+                });
                 buf.extend_from_slice(&(key_bytes.len() as u16).to_le_bytes());
                 buf.extend_from_slice(key_bytes);
                 buf.extend_from_slice(&(value.len() as u32).to_le_bytes());
                 buf.extend_from_slice(value);
-                let ttl_ms = match ttl {
-                    Some(d) => d.as_millis() as i64,
-                    None => -1,
-                };
-                buf.extend_from_slice(&ttl_ms.to_le_bytes());
+                buf.extend_from_slice(&expires_at_unix_ms.unwrap_or(-1).to_le_bytes());
                 Some(buf)
             }
             Command::Del { key } => {

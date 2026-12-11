@@ -215,6 +215,47 @@ cargo run --release --bin redis_compare -- --target zetdb --port 6379 --format t
 cargo run --release --bin redis_compare -- --target redis --port 6380 --format json
 ```
 
+### Carga TCP/RESP com k6
+
+Build o k6 com versões fixas do motor e da extensão TCP para manter os resultados reproduzíveis:
+
+```bash
+docker run --rm -u "$(id -u):$(id -g)" \
+  -v "$PWD/target:/xk6" -w /xk6 grafana/xk6 \
+  build v2.4.0 --with github.com/grafana/xk6-tcp@v0.3.1 --output /xk6/k6-zetdb
+
+# Terminal 1: use a temporary snapshot path so the benchmark does not touch project data
+cargo run --release -- --port 6379 --write-timeout-secs 0 \
+  --snapshot-path /tmp/zetdb-k6.zdb --snapshot-interval-secs 0
+
+# Terminal 2
+key_prefix="zetdb-k6-$(date +%s%N)"
+COMMAND=ALL VUS=1 ITERATIONS=50000 BATCH_SIZE=100 KEY_PREFIX="$key_prefix" ./target/k6-zetdb run benchmarks/zetdb_tcp.js
+```
+
+O modo `ALL` executa PING, SET, GET, DEL e INCR em fases sequenciais na mesma execução. Com essa configuração, são 1 milhão de comandos por operação (5 milhões no total). Cada lote envia 100 comandos antes de aguardar respostas; os contadores, erros, throughput e latência de lote ficam separados por operação. Esses resultados são informativos e não bloqueiam merges.
+Os resultados estão em [benchmarks/results/2026-12-11-wsl-k6-five-million.md](benchmarks/results/2026-12-11-wsl-k6-five-million.md).
+
+### Saturação RESP com gerador Rust
+
+Para medir throughput RESP com o gerador Rust nativo, sem k6, execute:
+
+```bash
+cargo run --release --bin resp_pipeline
+```
+
+O benchmark inicia uma instância temporária da ZetDB, percorre operações e tamanhos de lote concorrentes e valida todas as respostas. Amostras de 2 segundos no WSL, usando lotes de 500 comandos, mediram:
+
+| Operação | Máximo medido | Clientes | Erros |
+|---|---:|---:|---:|
+| PING | 16,61 milhões ops/s | 256 | 0 |
+| SET | 5,04 milhões ops/s | 32 | 0 |
+| GET | 6,69 milhões ops/s | 32 | 0 |
+| DEL | 8,33 milhões ops/s | 256 | 0 |
+| INCR | 4,81 milhões ops/s | 16 | 0 |
+
+Esses valores são máximos observados nos parâmetros testados, não limites teóricos. DEL usa um conjunto compartilhado de 100 mil chaves, então a maioria das exclusões concorrentes acaba sendo de chaves ausentes. Detalhes e limitações estão em [benchmarks/results/2026-12-11-wsl-max-resp-throughput.md](benchmarks/results/2026-12-11-wsl-max-resp-throughput.md).
+
 ## Licenca
 
 Este projeto esta licenciado sob a [Licenca MIT](LICENSE).

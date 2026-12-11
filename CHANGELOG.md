@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-11
+
+### Added
+
+- Rust-native RESP pipeline saturation benchmark with per-operation throughput results.
+
+### Changed
+
+- Update Rust dependencies and enforce pinned, least-privilege CI, release, and security workflows.
+- Run the container as a non-root user and include source/image SBOMs and release attestations.
+
+### Fixed
+
+- Preserve command semantics and TTL behavior in the optimized protocol path; validate UTF-8 keys and TTL bounds.
+- Prevent AOF batch duplication, flush every write under the `always` policy, and serialize append/rewrite operations.
+- Preserve absolute TTL expiry across AOF replay and snapshot restore while retaining legacy snapshot loading.
+- Apply `--max-keys` to the server engine and ignore out-of-range CPU affinity IDs.
 ## [0.2.1] - 2026-11-16
 
 ### Fixed

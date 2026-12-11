@@ -24,23 +24,23 @@ pub fn parse_inline_borrowed<'a>(
     original_input: &'a [u8],
 ) -> Result<FrameResultBorrowed<'a>, ParseError> {
     // Use memchr for fast \r\n scanning (SIMD-accelerated)
-    let pos = match memchr::memchr2(b'\r', b'\n', original_input) {
+    let (pos, terminator_len) = match memchr::memchr2(b'\r', b'\n', original_input) {
         Some(p)
             if p + 1 < original_input.len()
                 && original_input[p] == b'\r'
                 && original_input[p + 1] == b'\n' =>
         {
-            p
+            (p, 2)
         }
-        Some(p) if original_input[p] == b'\n' => p.saturating_sub(1), // Handle bare \n
+        Some(p) if original_input[p] == b'\n' => (p, 1), // Handle bare \n
         _ => {
             // No complete command yet - need more data
             return Ok(FrameResultBorrowed::Incomplete);
         }
     };
 
-    // pos now points to \r, command ends at pos + 2 (including \r\n)
-    let command_end = pos + 2;
+    // The terminator may be CRLF or a bare LF.
+    let command_end = pos + terminator_len;
     let input = trim(&original_input[..pos]);
 
     if input.is_empty() {
@@ -152,6 +152,7 @@ fn parse_get_borrowed<'a>(
         ));
     }
     let (key, trailing) = split_first_word(rest_trimmed);
+    validate_key_utf8(key)?;
     let trailing = trim(trailing);
     if !trailing.is_empty() {
         return Err(ParseError::SyntaxError(
@@ -181,6 +182,7 @@ fn parse_set_borrowed<'a>(
             "SET requires at least 2 arguments: SET <key> <value>".into(),
         ));
     }
+    validate_key_utf8(key)?;
     let value_part = trim(value_part);
     if value_part.is_empty() {
         return Err(ParseError::SyntaxError(
@@ -191,18 +193,32 @@ fn parse_set_borrowed<'a>(
     // We must only take the first token as the value, just like the original parser.
     let (value, trailing) = split_first_word(value_part);
     let trailing = trim(trailing);
-    // Check for TTL (optional 4th argument)
-    let ttl = if !trailing.is_empty() {
-        let (ttl_str, after_ttl) = split_first_word(trailing);
-        let after_ttl = trim(after_ttl);
-        if !after_ttl.is_empty() {
+    // Match the owned parser's Redis-style EX/PX TTL suffix.
+    let ttl = if trailing.is_empty() {
+        None
+    } else {
+        let (option, value) = split_first_word(trailing);
+        let value = trim(value);
+        if value.is_empty() || !trim(split_first_word(value).1).is_empty() {
             return Err(ParseError::SyntaxError(
-                "SET requires at most 4 arguments: SET <key> <value> [EX <seconds>]".into(),
+                "SET requires [EX seconds | PX milliseconds]".into(),
             ));
         }
-        parse_u64_ascii(ttl_str).map(Duration::from_secs)
-    } else {
-        None
+        let amount = parse_u64_ascii(value)
+            .ok_or_else(|| ParseError::SyntaxError("SET TTL must be a positive integer".into()))?;
+        let ttl = if eq_ignore_ascii_case(option, b"EX") {
+            Duration::from_secs(amount)
+        } else if eq_ignore_ascii_case(option, b"PX") {
+            Duration::from_millis(amount)
+        } else {
+            return Err(ParseError::SyntaxError("SET: unknown TTL option".into()));
+        };
+        if std::time::Instant::now().checked_add(ttl).is_none()
+            || std::time::SystemTime::now().checked_add(ttl).is_none()
+        {
+            return Err(ParseError::SyntaxError("SET TTL is too large".into()));
+        }
+        Some(ttl)
     };
     Ok(FrameResultBorrowed::Complete {
         consumed: command_end,
@@ -222,6 +238,7 @@ fn parse_del_borrowed<'a>(
         ));
     }
     let (key, trailing) = split_first_word(rest);
+    validate_key_utf8(key)?;
     let trailing = trim(trailing);
     if !trailing.is_empty() {
         return Err(ParseError::SyntaxError(
@@ -246,6 +263,7 @@ fn parse_incr_borrowed<'a>(
         ));
     }
     let (key, trailing) = split_first_word(rest);
+    validate_key_utf8(key)?;
     let trailing = trim(trailing);
     if !trailing.is_empty() {
         return Err(ParseError::SyntaxError(
@@ -271,6 +289,7 @@ fn parse_single_key_borrowed<'a>(
         ));
     }
     let (key, trailing) = split_first_word(rest);
+    validate_key_utf8(key)?;
     let trailing = trim(trailing);
     if !trailing.is_empty() {
         return Err(ParseError::SyntaxError(
@@ -295,6 +314,7 @@ fn parse_expire_borrowed<'a>(
         ));
     }
     let (key, seconds_part) = split_first_word(rest);
+    validate_key_utf8(key)?;
     let seconds_part = trim(seconds_part);
     if seconds_part.is_empty() {
         return Err(ParseError::SyntaxError(
@@ -304,6 +324,12 @@ fn parse_expire_borrowed<'a>(
     let seconds = parse_u64_ascii(seconds_part).ok_or_else(|| {
         ParseError::SyntaxError("EXPIRE: seconds must be a positive integer".into())
     })?;
+    let ttl = Duration::from_secs(seconds);
+    if std::time::Instant::now().checked_add(ttl).is_none()
+        || std::time::SystemTime::now().checked_add(ttl).is_none()
+    {
+        return Err(ParseError::SyntaxError("EXPIRE TTL is too large".into()));
+    }
     Ok(FrameResultBorrowed::Complete {
         consumed: command_end,
         command: ParsedCommand::Expire { key, seconds },
@@ -327,6 +353,7 @@ fn parse_mget_borrowed<'a>(
     while !remaining.is_empty() {
         let (key, trailing) = split_first_word(remaining);
         if !key.is_empty() {
+            validate_key_utf8(key)?;
             keys.push(key);
         }
         remaining = trim(trailing);
@@ -361,6 +388,7 @@ fn parse_mset_borrowed<'a>(
         if key.is_empty() {
             break;
         }
+        validate_key_utf8(key)?;
         remaining = trim(trailing);
         if remaining.is_empty() {
             return Err(ParseError::SyntaxError(
@@ -392,7 +420,66 @@ fn parse_u64_ascii(buf: &[u8]) -> Option<u64> {
         if !b.is_ascii_digit() {
             return None;
         }
-        n = n * 10 + u64::from(b - b'0');
+        n = n.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
     }
     Some(n)
+}
+
+fn validate_key_utf8(key: &[u8]) -> Result<(), ParseError> {
+    std::str::from_utf8(key)
+        .map(|_| ())
+        .map_err(|_| ParseError::SyntaxError("keys must be valid UTF-8".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_lf_terminator_keeps_the_full_command() {
+        match parse_inline_borrowed(b"PING\n").unwrap() {
+            FrameResultBorrowed::Complete {
+                consumed,
+                command: ParsedCommand::Ping,
+            } => {
+                assert_eq!(consumed, 5);
+            }
+            result => panic!("expected a complete PING frame, got {result:?}"),
+        }
+    }
+
+    #[test]
+    fn set_ttl_matches_inline_protocol_options() {
+        match parse_inline_borrowed(b"SET key value PX 25\r\n").unwrap() {
+            FrameResultBorrowed::Complete {
+                command: ParsedCommand::Set { ttl, .. },
+                ..
+            } => assert_eq!(ttl, Some(Duration::from_millis(25))),
+            result => panic!("expected SET with TTL, got {result:?}"),
+        }
+    }
+
+    #[test]
+    fn ttl_overflow_is_a_parse_error() {
+        assert!(matches!(
+            parse_inline_borrowed(b"SET key value EX 18446744073709551616\r\n"),
+            Err(ParseError::SyntaxError(_))
+        ));
+    }
+
+    #[test]
+    fn ttl_outside_instant_range_is_a_parse_error() {
+        assert!(matches!(
+            parse_inline_borrowed(b"SET key value EX 18446744073709551615\r\n"),
+            Err(ParseError::SyntaxError(_))
+        ));
+    }
+
+    #[test]
+    fn invalid_utf8_key_is_rejected_before_dispatch() {
+        assert!(matches!(
+            parse_inline_borrowed(b"GET \xff\r\n"),
+            Err(ParseError::SyntaxError(_))
+        ));
+    }
 }

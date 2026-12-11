@@ -83,7 +83,7 @@ impl DashMapEngine {
                     if ms > 0 {
                         ms
                     } else {
-                        -1
+                        1
                     }
                 }
                 None => -1,
@@ -92,25 +92,6 @@ impl DashMapEngine {
             count += 1;
         }
         count
-    }
-
-    /// Ultra-fast get for benchmark hot path - skips TTL check
-    /// Returns reference to entry data without cloning
-    #[inline(always)]
-    pub fn get_fast(&self, key: &str) -> Option<Bytes> {
-        let entry = self.map.get(key)?;
-        // Skip TTL check in benchmark mode for maximum performance
-        Some(entry.data.clone())
-    }
-
-    /// Ultra-fast set for benchmark hot path - no eviction, no TTL
-    /// Accepts &str key to avoid String allocation
-    #[inline(always)]
-    pub fn set_fast_str(&self, key: &str, value: Bytes) {
-        self.map.insert(
-            key.to_string().into_boxed_str(),
-            ValueEntry::new_fast(value),
-        );
     }
 }
 
@@ -239,7 +220,11 @@ impl KvEngine for DashMapEngine {
             self.map.remove_if(key, |_, v| v.is_expired());
             return false;
         }
-        entry.expires_at = Some(Instant::now() + std::time::Duration::from_secs(seconds));
+        let Some(expires_at) = Instant::now().checked_add(std::time::Duration::from_secs(seconds))
+        else {
+            return false;
+        };
+        entry.expires_at = Some(expires_at);
         true
     }
 

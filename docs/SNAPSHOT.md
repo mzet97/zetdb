@@ -16,7 +16,7 @@ Snapshot usa formato binário compacto com header, entries e footer com checksum
 ┌─────────────────────────────────────┐
 │ Header (18 bytes)                   │
 │   Magic: b"ZDB1" (4 bytes)         │
-│   Version: u8 = 1 (1 byte)         │
+│   Version: u8 = 2 (1 byte)         │
 │   Flags: u8 = 0 (1 byte, reserved) │
 │   Entry count: u32 LE (4 bytes)    │
 │   Created at: u64 LE (8 bytes,     │
@@ -27,8 +27,8 @@ Snapshot usa formato binário compacto com header, entries e footer com checksum
 │   Key bytes: [u8; key_len]         │
 │   Value length: u32 LE             │
 │   Value bytes: [u8; value_len]     │
-│   TTL remaining ms: i64 LE         │
-│     (-1 = sem TTL, >= 0 = ms)      │
+│   Expires at Unix ms: i64 LE       │
+│     (-1 = sem TTL)                 │
 ├─────────────────────────────────────┤
 │ Footer (4 bytes)                    │
 │   CRC32: u32 LE                    │
@@ -37,12 +37,15 @@ Snapshot usa formato binário compacto com header, entries e footer com checksum
 
 **Overhead por entry:** 14 bytes (2 + 4 + 8 fixos) + key/value lengths.
 
+Snapshots v1 continuam sendo aceitos. Neles, o campo de TTL contém o tempo restante em milissegundos; snapshots v2 gravam o instante absoluto de expiração.
+
 ### 2. Serialização de TTL
 
 `Instant` não é serializável (monotônico, não relativo a epoch). Solução:
 
-- **Dump:** `remaining_ms = expires_at.map(|t| t.duration_since(Instant::now()).as_millis() as i64).unwrap_or(-1)`
-- **Restore:** se `remaining_ms >= 0`, `expires_at = Some(Instant::now() + Duration::from_millis(remaining_ms))`
+- **Dump v2:** `expires_at_unix_ms = SystemTime::now() + remaining_ms`
+- **Restore v2:** converte o prazo Unix para um `Instant` usando o tempo restante no momento da carga
+- **Restore v1:** mantém o comportamento legado baseado no TTL restante salvo
 - **Expiração durante dump:** se `remaining_ms <= 0`, a entry é omitida do snapshot
 
 ### 3. Escrita atômica

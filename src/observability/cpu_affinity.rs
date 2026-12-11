@@ -6,6 +6,12 @@
 pub fn pin_thread_to_cpu(cpu_id: usize) {
     use libc::{cpu_set_t, sched_setaffinity, CPU_SET, CPU_ZERO};
 
+    let max_cpu_id = std::mem::size_of::<cpu_set_t>() * 8;
+    if cpu_id >= max_cpu_id {
+        log::warn!("CPU id {cpu_id} exceeds the supported affinity mask size");
+        return;
+    }
+
     unsafe {
         let mut cpuset: cpu_set_t = std::mem::zeroed();
         CPU_ZERO(&mut cpuset);
@@ -65,5 +71,11 @@ mod tests {
     fn test_pin_thread() {
         // Just verify it doesn't panic
         pin_thread_to_cpu(0);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn out_of_range_cpu_id_is_ignored() {
+        pin_thread_to_cpu(usize::MAX);
     }
 }

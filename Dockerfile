@@ -20,11 +20,13 @@ RUN touch src/main.rs src/lib.rs && cargo build --release
 FROM debian:bookworm-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates && rm -rf /var/lib/apt/lists/*
+    ca-certificates && rm -rf /var/lib/apt/lists/* && \
+    mkdir -p /data && chown 65532:65532 /data
 
 COPY --from=builder /usr/src/zetdb/target/release/zetdb /usr/local/bin/zetdb
 
 EXPOSE 6379
 VOLUME ["/data"]
+USER 65532:65532
 
 ENTRYPOINT ["zetdb", "--bind-addr", "0.0.0.0", "--snapshot-path", "/data/dump.zdb", "--aof-path", "/data/appendonly.zdb"]

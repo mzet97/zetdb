@@ -17,6 +17,8 @@ pub struct AofWriter {
     last_fsync: tokio::sync::Mutex<Instant>,
     // Batch buffer to reduce lock contention and syscalls
     batch_buffer: tokio::sync::Mutex<Vec<u8>>,
+    // A rewrite blocks new mutations until its snapshot is atomically installed.
+    operation_gate: tokio::sync::Mutex<()>,
 }
 
 impl AofWriter {
@@ -32,42 +34,35 @@ impl AofWriter {
             fsync_policy,
             last_fsync: tokio::sync::Mutex::new(Instant::now()),
             batch_buffer: tokio::sync::Mutex::new(Vec::with_capacity(AOF_BATCH_SIZE)),
+            operation_gate: tokio::sync::Mutex::new(()),
         })
     }
 
     /// Append a pre-serialized AOF entry (from Command::to_aof_entry).
     /// Batches writes to reduce lock contention and syscalls.
     pub async fn append_raw(&self, entry: &[u8]) -> io::Result<()> {
-        // Fast path: try to batch without flushing
-        {
+        let should_flush = {
             let mut batch = self.batch_buffer.lock().await;
             batch.extend_from_slice(entry);
 
-            // Only flush if batch is full
-            if batch.len() < AOF_BATCH_SIZE {
-                return Ok(());
-            }
-            // Batch is full, need to flush
-        }
+            batch.len() >= AOF_BATCH_SIZE
+                || matches!(self.fsync_policy, crate::config::FsyncPolicy::Always)
+        };
 
-        // Slow path: flush batch + current entry
-        self.flush_batch(entry).await
+        if should_flush {
+            self.flush_batch().await
+        } else {
+            Ok(())
+        }
     }
 
-    async fn flush_batch(&self, entry: &[u8]) -> io::Result<()> {
+    async fn flush_batch(&self) -> io::Result<()> {
         let mut file = self.file.lock().await;
-
-        // Write any pending batch
-        {
-            let mut batch = self.batch_buffer.lock().await;
-            if !batch.is_empty() {
-                file.write_all(&batch)?;
-                batch.clear();
-            }
+        let mut batch = self.batch_buffer.lock().await;
+        if !batch.is_empty() {
+            file.write_all(&batch)?;
+            batch.clear();
         }
-
-        // Write current entry
-        file.write_all(entry)?;
 
         match self.fsync_policy {
             crate::config::FsyncPolicy::Always => {
@@ -95,8 +90,11 @@ impl AofWriter {
             batch.clear();
         }
 
-        if matches!(self.fsync_policy, crate::config::FsyncPolicy::Always) {
+        if !matches!(self.fsync_policy, crate::config::FsyncPolicy::No) {
             file.sync_all()?;
+            if matches!(self.fsync_policy, crate::config::FsyncPolicy::Everysec) {
+                *self.last_fsync.lock().await = Instant::now();
+            }
         }
         Ok(())
     }
@@ -104,25 +102,29 @@ impl AofWriter {
     /// Force fsync regardless of policy (for background ticker).
     pub async fn flush_if_needed(&self) -> io::Result<()> {
         if matches!(self.fsync_policy, crate::config::FsyncPolicy::Everysec) {
+            let mut file = self.file.lock().await;
+            let mut batch = self.batch_buffer.lock().await;
             let mut last = self.last_fsync.lock().await;
             if last.elapsed() >= Duration::from_secs(1) {
-                // Flush any pending batch first
-                {
-                    let mut batch = self.batch_buffer.lock().await;
-                    if !batch.is_empty() {
-                        let mut file = self.file.lock().await;
-                        file.write_all(&batch)?;
-                        batch.clear();
-                        file.sync_all()?;
-                    } else {
-                        let file = self.file.lock().await;
-                        file.sync_all()?;
-                    }
+                if !batch.is_empty() {
+                    file.write_all(&batch)?;
+                    batch.clear();
                 }
+                file.sync_all()?;
                 *last = Instant::now();
             }
         }
         Ok(())
+    }
+
+    /// Hold this guard across a mutation and its AOF append.
+    pub async fn operation_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.operation_gate.lock().await
+    }
+
+    /// Hold this guard while flushing the log and installing a compacted snapshot.
+    async fn rewrite_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.operation_gate.lock().await
     }
 
     pub fn file_size(&self) -> io::Result<u64> {
@@ -133,18 +135,13 @@ impl AofWriter {
         &self.path
     }
 
-    /// Atomically swap the AOF file by renaming `tmp_path` over the current
-    /// file path and reopening the file handle. This is done inside the lock
-    /// so no concurrent append can write to a stale inode.
-    pub async fn finalize_rewrite(&self, tmp_path: &str) -> io::Result<()> {
+    /// Atomically replace the AOF with its compacted snapshot.
+    async fn finalize_rewrite(&self, tmp_path: &str) -> io::Result<()> {
         let mut file = self.file.lock().await;
-        // Flush any pending batch before rename
-        {
-            let mut batch = self.batch_buffer.lock().await;
-            if !batch.is_empty() {
-                file.write_all(&batch)?;
-                batch.clear();
-            }
+        let mut batch = self.batch_buffer.lock().await;
+        if !batch.is_empty() {
+            file.write_all(&batch)?;
+            batch.clear();
         }
         fs::rename(tmp_path, &self.path)?;
         *file = fs::OpenOptions::new()
@@ -163,6 +160,7 @@ const CMD_INCR: u8 = 0x03;
 const CMD_EXPIRE: u8 = 0x04;
 const CMD_FLUSHDB: u8 = 0x05;
 const CMD_MSET: u8 = 0x06;
+const CMD_SET_ABSOLUTE_TTL: u8 = 0x07;
 
 fn encode_key(buf: &mut Vec<u8>, key: &str) {
     let key_bytes = key.as_bytes();
@@ -175,6 +173,7 @@ fn encode_value(buf: &mut Vec<u8>, value: &[u8]) {
     buf.extend_from_slice(value);
 }
 
+#[cfg(test)]
 fn encode_ttl(buf: &mut Vec<u8>, ttl_ms: i64) {
     buf.extend_from_slice(&ttl_ms.to_le_bytes());
 }
@@ -259,7 +258,8 @@ pub fn replay_aof(engine: &DashMapEngine, path: &str) -> Result<usize, io::Error
         pos += 1;
 
         match cmd_type {
-            CMD_SET => {
+            CMD_SET | CMD_SET_ABSOLUTE_TTL => {
+                let absolute_ttl = cmd_type == CMD_SET_ABSOLUTE_TTL;
                 if pos + 2 > data.len() {
                     log::warn!("aof replay: truncated at key length (pos={pos})");
                     break;
@@ -310,7 +310,21 @@ pub fn replay_aof(engine: &DashMapEngine, path: &str) -> Result<usize, io::Error
                     }
                 };
 
-                let expires_at = if ttl_ms > 0 {
+                let expires_at = if absolute_ttl {
+                    let now_unix_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis()
+                        .min(i64::MAX as u128) as i64;
+                    let remaining_ms = ttl_ms.saturating_sub(now_unix_ms);
+                    if remaining_ms > 0 {
+                        Some(Instant::now() + Duration::from_millis(remaining_ms as u64))
+                    } else {
+                        let _ = engine.del(&key);
+                        replayed += 1;
+                        continue;
+                    }
+                } else if ttl_ms > 0 {
                     Some(Instant::now() + Duration::from_millis(ttl_ms as u64))
                 } else {
                     None
@@ -495,10 +509,24 @@ pub fn rewrite_aof(engine: &DashMapEngine, path: &str) -> Result<usize, io::Erro
     let mut buf = Vec::with_capacity(64 * 1024);
 
     let count = engine.dump_entries(|key, value, ttl_ms| {
-        buf.push(CMD_SET);
+        let expires_at_unix_ms = if ttl_ms >= 0 {
+            let now_unix_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+                .min(i64::MAX as u128) as i64;
+            Some(now_unix_ms.saturating_add(ttl_ms))
+        } else {
+            None
+        };
+        buf.push(if expires_at_unix_ms.is_some() {
+            CMD_SET_ABSOLUTE_TTL
+        } else {
+            CMD_SET
+        });
         encode_key(&mut buf, key);
         encode_value(&mut buf, value);
-        encode_ttl(&mut buf, ttl_ms);
+        buf.extend_from_slice(&expires_at_unix_ms.unwrap_or(-1).to_le_bytes());
     });
 
     {
@@ -535,6 +563,12 @@ pub async fn run_aof_rewriter(
         }
 
         let tmp_path = format!("{}.tmp", writer.path());
+        let _rewrite_guard = writer.rewrite_guard().await;
+        if let Err(e) = writer.flush().await {
+            log::error!("aof rewrite pre-flush failed: {e}");
+            continue;
+        }
+
         match rewrite_aof(&engine, writer.path()) {
             Ok(count) => {
                 if let Err(e) = writer.finalize_rewrite(&tmp_path).await {
@@ -616,6 +650,138 @@ mod tests {
         assert_eq!(count, 2);
         assert_eq!(engine2.get("k1").unwrap().unwrap().data, Bytes::from("v1"));
         assert_eq!(engine2.get("k2").unwrap().unwrap().data, Bytes::from("v2"));
+    }
+
+    #[tokio::test]
+    async fn batch_threshold_does_not_duplicate_the_entry_that_fills_it() {
+        let path = temp_path("batch_threshold");
+        ensure_dir(&path);
+        let _ = fs::remove_file(&path);
+        let writer = AofWriter::new(&path, crate::config::FsyncPolicy::No).unwrap();
+        let entry = crate::domain::command::Command::Incr {
+            key: "counter".into(),
+        }
+        .to_aof_entry()
+        .unwrap();
+
+        for _ in 0..1100 {
+            writer.append_raw(&entry).await.unwrap();
+        }
+        writer.flush().await.unwrap();
+
+        let engine = DashMapEngine::new();
+        let replayed = replay_aof(&engine, &path).unwrap();
+        assert_eq!(replayed, 1100);
+        assert_eq!(
+            engine.get("counter").unwrap().unwrap().data,
+            Bytes::from("1100")
+        );
+    }
+
+    #[tokio::test]
+    async fn always_policy_flushes_each_small_entry() {
+        let path = temp_path("always_flush");
+        ensure_dir(&path);
+        let _ = fs::remove_file(&path);
+        let writer = AofWriter::new(&path, crate::config::FsyncPolicy::Always).unwrap();
+        let entry = crate::domain::command::Command::Incr {
+            key: "counter".into(),
+        }
+        .to_aof_entry()
+        .unwrap();
+
+        writer.append_raw(&entry).await.unwrap();
+
+        assert_eq!(fs::metadata(&path).unwrap().len(), entry.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn ttl_does_not_restart_when_replaying_after_expiration() {
+        let path = temp_path("ttl_absolute_expiry");
+        ensure_dir(&path);
+        let _ = fs::remove_file(&path);
+        let writer = AofWriter::new(&path, crate::config::FsyncPolicy::No).unwrap();
+        let entry = crate::domain::command::Command::Set {
+            key: "short-lived".into(),
+            value: Bytes::from("value"),
+            ttl: Some(Duration::from_millis(40)),
+        }
+        .to_aof_entry()
+        .unwrap();
+        writer.append_raw(&entry).await.unwrap();
+        writer.flush().await.unwrap();
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let restored = DashMapEngine::new();
+        replay_aof(&restored, &path).unwrap();
+        assert!(restored.get("short-lived").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn rewrite_replays_commands_written_during_snapshot() {
+        let path = temp_path("rewrite_delta");
+        let tmp_path = format!("{path}.tmp");
+        ensure_dir(&path);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&tmp_path);
+        let writer =
+            std::sync::Arc::new(AofWriter::new(&path, crate::config::FsyncPolicy::No).unwrap());
+        let engine = std::sync::Arc::new(DashMapEngine::new());
+        engine
+            .set("before".into(), ValueEntry::new(Bytes::from("snapshot")))
+            .unwrap();
+        let before = crate::domain::command::Command::Set {
+            key: "before".into(),
+            value: Bytes::from("snapshot"),
+            ttl: None,
+        }
+        .to_aof_entry()
+        .unwrap();
+        writer.append_raw(&before).await.unwrap();
+        writer.flush().await.unwrap();
+
+        let rewrite_guard = writer.rewrite_guard().await;
+        rewrite_aof(&engine, &path).unwrap();
+
+        let writer_for_operation = writer.clone();
+        let engine_for_operation = engine.clone();
+        let (attempted_tx, attempted_rx) = tokio::sync::oneshot::channel();
+        let mut operation = tokio::spawn(async move {
+            attempted_tx.send(()).ok();
+            let _operation_guard = writer_for_operation.operation_guard().await;
+            engine_for_operation
+                .set("during".into(), ValueEntry::new(Bytes::from("delta")))
+                .unwrap();
+            let during = crate::domain::command::Command::Set {
+                key: "during".into(),
+                value: Bytes::from("delta"),
+                ttl: None,
+            }
+            .to_aof_entry()
+            .unwrap();
+            writer_for_operation.append_raw(&during).await.unwrap();
+        });
+        attempted_rx.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut operation)
+                .await
+                .is_err()
+        );
+        writer.finalize_rewrite(&tmp_path).await.unwrap();
+        drop(rewrite_guard);
+        operation.await.unwrap();
+        writer.flush().await.unwrap();
+
+        let restored = DashMapEngine::new();
+        assert_eq!(replay_aof(&restored, &path).unwrap(), 2);
+        assert_eq!(
+            restored.get("before").unwrap().unwrap().data,
+            Bytes::from("snapshot")
+        );
+        assert_eq!(
+            restored.get("during").unwrap().unwrap().data,
+            Bytes::from("delta")
+        );
     }
 
     #[tokio::test]
