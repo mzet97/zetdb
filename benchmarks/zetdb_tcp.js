@@ -22,13 +22,29 @@ const port = Number(__ENV.ZETDB_PORT || 6379);
 const keyPrefix = __ENV.KEY_PREFIX || `zetdb-k6-${Date.now()}`;
 const preseeded = __ENV.PRESEEDED === '1';
 const selectedCommand = (__ENV.COMMAND || 'PING').toUpperCase();
-const metricCommand = selectedCommand.toLowerCase();
-const batchLatency = new Trend(`zetdb_${metricCommand}_batch_latency_ms`, true);
-const operations = new Counter(`zetdb_${metricCommand}_operations`);
-const responseErrors = new Rate(`zetdb_${metricCommand}_errors`);
+const allCommands = ['PING', 'SET', 'GET', 'DEL', 'INCR'];
+const allMode = selectedCommand === 'ALL';
+const iterationsPerCommand = allMode ? iterationsPerVu / allCommands.length : iterationsPerVu;
+const batchesPerCommand = iterationsPerCommand;
+const commandMetrics = {};
+for (const command of allCommands) {
+  const metricCommand = command.toLowerCase();
+  commandMetrics[command] = {
+    batchLatency: new Trend(`zetdb_${metricCommand}_batch_latency_ms`, true),
+    operations: new Counter(`zetdb_${metricCommand}_operations`),
+    errors: new Rate(`zetdb_${metricCommand}_errors`),
+    throughput: new Trend(`zetdb_${metricCommand}_throughput_ops_s`),
+  };
+}
+let activeCommand;
+let commandStartedAt;
+let commandOperations = 0;
 
-if (!['PING', 'SET', 'GET', 'DEL'].includes(selectedCommand)) {
+if (!allMode && !allCommands.includes(selectedCommand)) {
   throw new Error(`Unsupported COMMAND: ${selectedCommand}`);
+}
+if (allMode && (vus !== 1 || !Number.isInteger(iterationsPerCommand))) {
+  throw new Error('COMMAND=ALL requires VUS=1 and ITERATIONS divisible by 5');
 }
 
 function resp(args) {
@@ -123,37 +139,55 @@ export async function setup() {
 }
 
 export default async function (data) {
+  const command = allMode ? allCommands[Math.floor(__ITER / iterationsPerCommand)] : selectedCommand;
+  const metrics = commandMetrics[command];
+  if (command !== activeCommand) {
+    activeCommand = command;
+    commandStartedAt = Date.now();
+    commandOperations = 0;
+  }
+
   const started = Date.now();
   let client;
   const frames = [];
   const expected = [];
   for (let offset = 0; offset < batchSize; offset += 1) {
-    const index = (__VU - 1) * iterationsPerVu * batchSize + __ITER * batchSize + offset + 1;
+    const iterationInCommand = allMode ? __ITER % iterationsPerCommand : __ITER;
+    const index = (__VU - 1) * iterationsPerCommand * batchSize + iterationInCommand * batchSize + offset + 1;
     const key = `${data.keyPrefix}-${index}`;
     let args;
     let response;
-    switch (selectedCommand) {
+    switch (command) {
       case 'PING': args = ['PING']; response = '+PONG\r\n'; break;
       case 'SET': args = ['SET', key, 'v']; response = '+OK\r\n'; break;
       case 'GET': args = ['GET', key]; response = '$1\r\nv\r\n'; break;
       case 'DEL': args = ['DEL', key]; response = ':1\r\n'; break;
+      case 'INCR': args = ['INCR', key]; response = ':1\r\n'; break;
     }
     frames.push(resp(args));
     expected.push(response);
   }
-  operations.add(batchSize);
+  metrics.operations.add(batchSize);
   try {
     client = await connect();
     const actual = await client.pipeline(frames);
     for (let index = 0; index < actual.length; index += 1) {
-      const ok = check(actual[index], { [`RESP ${selectedCommand}`]: (response) => response === expected[index] });
-      responseErrors.add(ok ? 0 : 1);
+      const ok = check(actual[index], { [`RESP ${command}`]: (response) => response === expected[index] });
+      metrics.errors.add(ok ? 0 : 1);
     }
   } catch (_) {
-    for (let index = 0; index < batchSize; index += 1) responseErrors.add(1);
+    for (let index = 0; index < batchSize; index += 1) metrics.errors.add(1);
   } finally {
     if (client) client.close();
-    batchLatency.add(Date.now() - started);
+    metrics.batchLatency.add(Date.now() - started);
+    commandOperations += batchSize;
+    const commandEnd = allMode
+      ? (__ITER + 1) % iterationsPerCommand === 0
+      : __ITER === iterationsPerVu - 1;
+    if (commandEnd) {
+      const elapsedSeconds = Math.max((Date.now() - commandStartedAt) / 1000, 0.001);
+      metrics.throughput.add(commandOperations / elapsedSeconds);
+    }
   }
 }
 

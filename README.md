@@ -230,14 +230,11 @@ cargo run --release -- --port 6379 --write-timeout-secs 0 \
 
 # Terminal 2
 key_prefix="zetdb-k6-$(date +%s%N)"
-COMMAND=PING VUS=2 ITERATIONS=100 BATCH_SIZE=100 KEY_PREFIX="$key_prefix" ./target/k6-zetdb run benchmarks/zetdb_tcp.js
-COMMAND=SET  VUS=2 ITERATIONS=100 BATCH_SIZE=100 KEY_PREFIX="$key_prefix" ./target/k6-zetdb run benchmarks/zetdb_tcp.js
-COMMAND=GET  VUS=2 ITERATIONS=100 BATCH_SIZE=100 KEY_PREFIX="$key_prefix" PRESEEDED=1 ./target/k6-zetdb run benchmarks/zetdb_tcp.js
-COMMAND=DEL  VUS=2 ITERATIONS=100 BATCH_SIZE=100 KEY_PREFIX="$key_prefix" PRESEEDED=1 ./target/k6-zetdb run benchmarks/zetdb_tcp.js
+COMMAND=ALL VUS=1 ITERATIONS=50000 BATCH_SIZE=100 KEY_PREFIX="$key_prefix" ./target/k6-zetdb run benchmarks/zetdb_tcp.js
 ```
 
-Cada execução mede somente um comando, enviando 100 operações por lote antes de aguardar as respostas. Com a configuração acima, são 20.000 operações por comando. SET cria o conjunto usado depois por GET e DEL; GET e DEL executam separadamente sobre as mesmas chaves pré-carregadas. DEL consome essas chaves. O throughput mede comandos processados/s; a latência p50/p95 é da resposta do lote, não de um comando individual. Esses resultados são informativos e não bloqueiam merges.
-Os resultados separados do perfil WSL do ZetDB estão em [benchmarks/results/2026-12-11-wsl-zetdb-only-k6.md](benchmarks/results/2026-12-11-wsl-zetdb-only-k6.md).
+O modo `ALL` executa PING, SET, GET, DEL e INCR em fases sequenciais na mesma execução. Com essa configuração, são 1 milhão de comandos por operação (5 milhões no total). Cada lote envia 100 comandos antes de aguardar respostas; os contadores, erros, throughput e latência de lote ficam separados por operação. Esses resultados são informativos e não bloqueiam merges.
+Os resultados estão em [benchmarks/results/2026-12-11-wsl-k6-five-million.md](benchmarks/results/2026-12-11-wsl-k6-five-million.md).
 
 ## Licenca
 
