@@ -236,6 +236,16 @@ COMMAND=ALL VUS=1 ITERATIONS=50000 BATCH_SIZE=100 KEY_PREFIX="$key_prefix" ./tar
 O modo `ALL` executa PING, SET, GET, DEL e INCR em fases sequenciais na mesma execução. Com essa configuração, são 1 milhão de comandos por operação (5 milhões no total). Cada lote envia 100 comandos antes de aguardar respostas; os contadores, erros, throughput e latência de lote ficam separados por operação. Esses resultados são informativos e não bloqueiam merges.
 Os resultados estão em [benchmarks/results/2026-12-11-wsl-k6-five-million.md](benchmarks/results/2026-12-11-wsl-k6-five-million.md).
 
+### Saturação RESP com gerador Rust
+
+Para medir throughput RESP sem o custo do k6, execute:
+
+```bash
+cargo run --release --bin resp_pipeline
+```
+
+O benchmark inicia uma instância temporária da ZetDB, percorre operações e tamanhos de lote concorrentes e valida todas as respostas. O maior throughput medido no WSL está em [benchmarks/results/2026-12-11-wsl-max-resp-throughput.md](benchmarks/results/2026-12-11-wsl-max-resp-throughput.md).
+
 ## Licenca
 
 Este projeto esta licenciado sob a [Licenca MIT](LICENSE).
