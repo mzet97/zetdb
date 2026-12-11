@@ -2,18 +2,33 @@ import { Socket } from 'k6/x/tcp';
 import { check } from 'k6';
 import { Counter, Rate, Trend } from 'k6/metrics';
 
+const vus = Number(__ENV.VUS || 2);
+const iterationsPerVu = Number(__ENV.ITERATIONS || 100);
+
 export const options = {
-  vus: Number(__ENV.VUS || 2),
-  iterations: Number(__ENV.ITERATIONS || 100),
+  scenarios: {
+    default: {
+      executor: 'per-vu-iterations',
+      vus,
+      iterations: iterationsPerVu,
+    },
+  },
   summaryTrendStats: ['avg', 'med', 'p(90)', 'p(95)', 'max'],
 };
 
 const host = __ENV.ZETDB_HOST || '127.0.0.1';
 const port = Number(__ENV.ZETDB_PORT || 6379);
 const keyPrefix = __ENV.KEY_PREFIX || `zetdb-k6-${Date.now()}`;
-const responseLatency = new Trend('zetdb_resp_command_latency_ms', true);
-const operations = new Counter('zetdb_resp_operations');
-const responseErrors = new Rate('zetdb_resp_errors');
+const preseeded = __ENV.PRESEEDED === '1';
+const selectedCommand = (__ENV.COMMAND || 'PING').toUpperCase();
+const metricCommand = selectedCommand.toLowerCase();
+const responseLatency = new Trend(`zetdb_${metricCommand}_latency_ms`, true);
+const operations = new Counter(`zetdb_${metricCommand}_operations`);
+const responseErrors = new Rate(`zetdb_${metricCommand}_errors`);
+
+if (!['PING', 'SET', 'GET', 'DEL'].includes(selectedCommand)) {
+  throw new Error(`Unsupported COMMAND: ${selectedCommand}`);
+}
 
 function resp(args) {
   return `*${args.length}\r\n${args.map((arg) => `$${arg.length}\r\n${arg}\r\n`).join('')}`;
@@ -82,31 +97,59 @@ async function connect() {
   };
 }
 
-async function command(client, name, frame, expected) {
-  const started = Date.now();
-  operations.add(1, { command: name });
-  let actual;
-  try {
-    actual = await client.request(frame);
-  } catch (_) {
-    responseLatency.add(Date.now() - started, { command: name });
-    responseErrors.add(1, { command: name });
-    return;
-  }
-  responseLatency.add(Date.now() - started, { command: name });
-  const ok = check(actual, { [`RESP ${name}`]: (response) => response === expected });
-  responseErrors.add(ok ? 0 : 1, { command: name });
+async function request(client, args) {
+  return client.request(resp(args));
 }
 
-export default async function () {
+export async function setup() {
+  if ((selectedCommand !== 'GET' && selectedCommand !== 'DEL') || preseeded) return { keyPrefix };
+
   const client = await connect();
-  const key = `${keyPrefix}-${__VU}`;
-  const value = `v-${__ITER}`;
+  const count = vus * iterationsPerVu;
   try {
-    await command(client, 'PING', resp(['PING']), '+PONG\r\n');
-    await command(client, 'SET', resp(['SET', key, value]), '+OK\r\n');
-    await command(client, 'GET', resp(['GET', key]), `$${value.length}\r\n${value}\r\n`);
-    await command(client, 'DEL', resp(['DEL', key]), ':1\r\n');
+    for (let index = 1; index <= count; index += 1) {
+      await client.request(resp(['SET', `${keyPrefix}-${index}`, 'v']));
+    }
+  } finally {
+    client.close();
+  }
+  return { keyPrefix };
+}
+
+export default async function (data) {
+  operations.add(1);
+  const started = Date.now();
+  let ok = false;
+  let client;
+  try {
+    client = await connect();
+    const key = `${data.keyPrefix}-${(__VU - 1) * iterationsPerVu + __ITER + 1}`;
+    const value = 'v';
+    let args;
+    let expected;
+    switch (selectedCommand) {
+      case 'PING': args = ['PING']; expected = '+PONG\r\n'; break;
+      case 'SET': args = ['SET', key, value]; expected = '+OK\r\n'; break;
+      case 'GET': args = ['GET', key]; expected = '$1\r\nv\r\n'; break;
+      case 'DEL': args = ['DEL', key]; expected = ':1\r\n'; break;
+    }
+    const actual = await request(client, args);
+    ok = check(actual, { [`RESP ${selectedCommand}`]: (response) => response === expected });
+  } finally {
+    if (client) client.close();
+    responseLatency.add(Date.now() - started);
+    responseErrors.add(ok ? 0 : 1);
+  }
+}
+
+export async function teardown(data) {
+  if (selectedCommand !== 'GET' || preseeded) return;
+  const client = await connect();
+  const count = vus * iterationsPerVu;
+  try {
+    for (let index = 1; index <= count; index += 1) {
+      await client.request(resp(['DEL', `${data.keyPrefix}-${index}`]));
+    }
   } finally {
     client.close();
   }

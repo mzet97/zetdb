@@ -229,12 +229,15 @@ cargo run --release -- --port 6379 --write-timeout-secs 0 \
   --snapshot-path /tmp/zetdb-k6.zdb --snapshot-interval-secs 0
 
 # Terminal 2
-./target/k6-zetdb run benchmarks/zetdb_tcp.js
-VUS=4 ITERATIONS=200 ./target/k6-zetdb run benchmarks/zetdb_tcp.js
+key_prefix="zetdb-k6-$(date +%s%N)"
+COMMAND=PING VUS=2 ITERATIONS=500 KEY_PREFIX="$key_prefix" ./target/k6-zetdb run benchmarks/zetdb_tcp.js
+COMMAND=SET  VUS=2 ITERATIONS=500 KEY_PREFIX="$key_prefix" ./target/k6-zetdb run benchmarks/zetdb_tcp.js
+COMMAND=GET  VUS=2 ITERATIONS=500 KEY_PREFIX="$key_prefix" PRESEEDED=1 ./target/k6-zetdb run benchmarks/zetdb_tcp.js
+COMMAND=DEL  VUS=2 ITERATIONS=500 KEY_PREFIX="$key_prefix" PRESEEDED=1 ./target/k6-zetdb run benchmarks/zetdb_tcp.js
 ```
 
-O relatório mostra throughput, latências p50/p95 e respostas inválidas. Esses resultados são informativos e não bloqueiam merges.
-Um resultado recente do perfil WSL do ZetDB está em [benchmarks/results/2026-12-11-wsl-zetdb-only-k6.md](benchmarks/results/2026-12-11-wsl-zetdb-only-k6.md).
+Cada execução mede somente um comando, com 500 operações por VU (1.000 no total com a configuração acima). SET cria o conjunto usado depois por GET e DEL; GET e DEL executam separadamente sobre as mesmas chaves pré-carregadas. DEL consome essas chaves, sem preparação ou limpeza no intervalo medido. O relatório mostra operações/s, latências p50/p95 e respostas inválidas. Esses resultados são informativos e não bloqueiam merges.
+Os resultados separados do perfil WSL do ZetDB estão em [benchmarks/results/2026-12-11-wsl-zetdb-only-k6.md](benchmarks/results/2026-12-11-wsl-zetdb-only-k6.md).
 
 ## Licenca
 
