@@ -234,6 +234,7 @@ VUS=4 ITERATIONS=200 ./target/k6-zetdb run benchmarks/zetdb_tcp.js
 ```
 
 O relatório mostra throughput, latências p50/p95 e respostas inválidas. Esses resultados são informativos e não bloqueiam merges.
+Um exemplo de comparação local com Redis está em [benchmarks/results/2026-12-10-wsl-k6-smoke.md](benchmarks/results/2026-12-10-wsl-k6-smoke.md).
 
 ## Licenca
 

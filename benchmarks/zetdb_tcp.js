@@ -10,6 +10,7 @@ export const options = {
 
 const host = __ENV.ZETDB_HOST || '127.0.0.1';
 const port = Number(__ENV.ZETDB_PORT || 6379);
+const keyPrefix = __ENV.KEY_PREFIX || `zetdb-k6-${Date.now()}`;
 const responseLatency = new Trend('zetdb_resp_command_latency_ms', true);
 const operations = new Counter('zetdb_resp_operations');
 const responseErrors = new Rate('zetdb_resp_errors');
@@ -99,12 +100,13 @@ async function command(client, name, frame, expected) {
 
 export default async function () {
   const client = await connect();
-  const key = `k6-${__VU}`;
+  const key = `${keyPrefix}-${__VU}`;
   const value = `v-${__ITER}`;
   try {
     await command(client, 'PING', resp(['PING']), '+PONG\r\n');
     await command(client, 'SET', resp(['SET', key, value]), '+OK\r\n');
     await command(client, 'GET', resp(['GET', key]), `$${value.length}\r\n${value}\r\n`);
+    await command(client, 'DEL', resp(['DEL', key]), ':1\r\n');
   } finally {
     client.close();
   }
