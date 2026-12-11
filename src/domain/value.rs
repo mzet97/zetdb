@@ -26,16 +26,6 @@ impl ValueEntry {
         }
     }
 
-    /// Fast-path constructor for benchmark scenarios.
-    /// Uses None for created_at to avoid syscall overhead.
-    pub fn new_fast(data: Bytes) -> Self {
-        Self {
-            data,
-            expires_at: None,
-            created_at: None,
-        }
-    }
-
     pub fn is_expired(&self) -> bool {
         self.expires_at.is_some_and(|exp| Instant::now() >= exp)
     }

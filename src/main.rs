@@ -22,7 +22,7 @@ async fn main() {
     log::info!("Starting ZetDB with {} worker threads", num_workers);
 
     let config = Config::parse();
-    let engine = Arc::new(DashMapEngine::new());
+    let engine = Arc::new(DashMapEngine::with_max_keys(config.max_keys));
     let snapshot_enabled = config.snapshot.enabled();
     let snapshot_path = config.snapshot.path().to_string();
 

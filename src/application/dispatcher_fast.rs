@@ -1,30 +1,50 @@
+use crate::application::dispatcher_borrowed::dispatch_borrowed_to_buffer;
 use crate::domain::parsed_command::ParsedCommand;
+use crate::domain::value::ValueEntry;
 use crate::storage::dashmap_engine::DashMapEngine;
-use bytes::BytesMut;
+use crate::storage::engine::KvEngine;
+use bytes::{Bytes, BytesMut};
 
-/// Ultra-fast dispatch for benchmark scenarios.
-/// Skips all error handling, TTL checks, and metrics.
-/// Uses get_fast/set_fast which avoid clones and checks.
+fn write_invalid_key_error(buf: &mut BytesMut) {
+    buf.extend_from_slice(b"-ERR key must be valid UTF-8\r\n");
+}
+
+/// Dispatch the common inline commands without bypassing storage semantics.
 #[inline(always)]
 pub fn dispatch_fast(engine: &DashMapEngine, cmd: ParsedCommand<'_>, buf: &mut BytesMut) {
     match cmd {
         ParsedCommand::Get { key } => {
-            // Direct lookup without str conversion overhead
-            let key_str = unsafe { std::str::from_utf8_unchecked(key) };
-            match engine.get_fast(key_str) {
-                Some(data) => {
+            let Ok(key) = std::str::from_utf8(key) else {
+                write_invalid_key_error(buf);
+                return;
+            };
+            match engine.get(key) {
+                Ok(Some(entry)) => {
                     buf.extend_from_slice(b"+");
-                    buf.extend_from_slice(&data);
+                    buf.extend_from_slice(&entry.data);
                     buf.extend_from_slice(b"\r\n");
                 }
-                None => buf.extend_from_slice(b"$-1\r\n"),
+                Ok(None) => buf.extend_from_slice(b"$-1\r\n"),
+                Err(_) => buf.extend_from_slice(b"-ERR internal\r\n"),
             }
         }
-        ParsedCommand::Set { key, value, .. } => {
-            let key_str = unsafe { std::str::from_utf8_unchecked(key) };
-            engine.set_fast_str(key_str, bytes::Bytes::copy_from_slice(value));
-            buf.extend_from_slice(b"+OK\r\n");
+        ParsedCommand::Set { key, value, ttl } => {
+            let Ok(key) = std::str::from_utf8(key) else {
+                write_invalid_key_error(buf);
+                return;
+            };
+            let data = Bytes::copy_from_slice(value);
+            let entry = match ttl {
+                Some(ttl) => ValueEntry::with_ttl(data, ttl),
+                None => ValueEntry::new(data),
+            };
+            match engine.set(key.to_owned(), entry) {
+                Ok(()) => buf.extend_from_slice(b"+OK\r\n"),
+                Err(_) => buf.extend_from_slice(b"-ERR out of memory\r\n"),
+            }
         }
-        _ => buf.extend_from_slice(b"-ERR unsupported\r\n"),
+        command => {
+            dispatch_borrowed_to_buffer(engine, command, buf, false);
+        }
     }
 }

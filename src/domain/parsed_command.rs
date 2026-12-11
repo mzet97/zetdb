@@ -128,5 +128,5 @@ impl<'a> ParsedCommand<'a> {
 
 #[inline(always)]
 fn bytes_to_string(b: &[u8]) -> String {
-    unsafe { String::from_utf8_unchecked(b.to_vec()) }
+    String::from_utf8_lossy(b).into_owned()
 }

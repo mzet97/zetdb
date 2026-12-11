@@ -3,6 +3,20 @@ use crate::storage::dashmap_engine::DashMapEngine;
 use crate::storage::engine::KvEngine;
 use bytes::BytesMut;
 
+fn invalid_key_error(buf: &mut BytesMut) {
+    buf.extend_from_slice(b"-ERR key must be valid UTF-8\r\n");
+}
+
+fn key_str<'a>(key: &'a [u8], buf: &mut BytesMut) -> Option<&'a str> {
+    match std::str::from_utf8(key) {
+        Ok(key) => Some(key),
+        Err(_) => {
+            invalid_key_error(buf);
+            None
+        }
+    }
+}
+
 /// Dispatch borrowed command and write response directly to buffer (zero-allocation hot path).
 /// This avoids creating Command enum and boxing errors.
 #[inline(always)]
@@ -14,7 +28,10 @@ pub fn dispatch_borrowed_to_buffer(
 ) {
     match cmd {
         ParsedCommand::Get { key } => {
-            match engine.get(std::str::from_utf8(key).unwrap_or("")) {
+            let Some(key) = key_str(key, buf) else {
+                return;
+            };
+            match engine.get(key) {
                 Ok(Some(entry)) => {
                     if is_resp {
                         // RESP bulk string: $<len>\r\n<data>\r\n
@@ -36,7 +53,9 @@ pub fn dispatch_borrowed_to_buffer(
             }
         }
         ParsedCommand::Set { key, value, ttl } => {
-            let key_str = std::str::from_utf8(key).unwrap_or("");
+            let Some(key_str) = key_str(key, buf) else {
+                return;
+            };
             let entry = match ttl {
                 Some(dur) => crate::domain::value::ValueEntry::with_ttl(
                     bytes::Bytes::copy_from_slice(value),
@@ -50,24 +69,34 @@ pub fn dispatch_borrowed_to_buffer(
             }
         }
         ParsedCommand::Ping => buf.extend_from_slice(b"+PONG\r\n"),
-        ParsedCommand::Del { key } => match engine.del(std::str::from_utf8(key).unwrap_or("")) {
-            Ok(existed) => {
-                buf.extend_from_slice(b":");
-                let mut itoa_buf = itoa::Buffer::new();
-                buf.extend_from_slice(itoa_buf.format(if existed { 1 } else { 0 }).as_bytes());
-                buf.extend_from_slice(b"\r\n");
+        ParsedCommand::Del { key } => {
+            let Some(key) = key_str(key, buf) else {
+                return;
+            };
+            match engine.del(key) {
+                Ok(existed) => {
+                    buf.extend_from_slice(b":");
+                    let mut itoa_buf = itoa::Buffer::new();
+                    buf.extend_from_slice(itoa_buf.format(if existed { 1 } else { 0 }).as_bytes());
+                    buf.extend_from_slice(b"\r\n");
+                }
+                Err(_) => buf.extend_from_slice(b"-ERR internal\r\n"),
             }
-            Err(_) => buf.extend_from_slice(b"-ERR internal\r\n"),
-        },
-        ParsedCommand::Incr { key } => match engine.incr(std::str::from_utf8(key).unwrap_or("")) {
-            Ok(n) => {
-                buf.extend_from_slice(b":");
-                let mut itoa_buf = itoa::Buffer::new();
-                buf.extend_from_slice(itoa_buf.format(n).as_bytes());
-                buf.extend_from_slice(b"\r\n");
+        }
+        ParsedCommand::Incr { key } => {
+            let Some(key) = key_str(key, buf) else {
+                return;
+            };
+            match engine.incr(key) {
+                Ok(n) => {
+                    buf.extend_from_slice(b":");
+                    let mut itoa_buf = itoa::Buffer::new();
+                    buf.extend_from_slice(itoa_buf.format(n).as_bytes());
+                    buf.extend_from_slice(b"\r\n");
+                }
+                Err(_) => buf.extend_from_slice(b"-ERR type\r\n"),
             }
-            Err(_) => buf.extend_from_slice(b"-ERR type\r\n"),
-        },
+        }
         ParsedCommand::Info => {
             let m = crate::observability::metrics::metrics();
             m.flush_all();
@@ -117,7 +146,10 @@ pub fn dispatch_borrowed_to_buffer(
             buf.extend_from_slice(b"\r\n");
         }
         ParsedCommand::Exists { key } => {
-            match engine.exists(std::str::from_utf8(key).unwrap_or("")) {
+            let Some(key) = key_str(key, buf) else {
+                return;
+            };
+            match engine.exists(key) {
                 true => {
                     buf.extend_from_slice(b":");
                     let mut itoa_buf = itoa::Buffer::new();
@@ -132,19 +164,26 @@ pub fn dispatch_borrowed_to_buffer(
                 }
             }
         }
-        ParsedCommand::Ttl { key } => match engine.ttl_secs(std::str::from_utf8(key).unwrap_or(""))
-        {
-            -2 => buf.extend_from_slice(b":-2\r\n"),
-            -1 => buf.extend_from_slice(b":-1\r\n"),
-            ttl => {
-                buf.extend_from_slice(b":");
-                let mut itoa_buf = itoa::Buffer::new();
-                buf.extend_from_slice(itoa_buf.format(ttl).as_bytes());
-                buf.extend_from_slice(b"\r\n");
+        ParsedCommand::Ttl { key } => {
+            let Some(key) = key_str(key, buf) else {
+                return;
+            };
+            match engine.ttl_secs(key) {
+                -2 => buf.extend_from_slice(b":-2\r\n"),
+                -1 => buf.extend_from_slice(b":-1\r\n"),
+                ttl => {
+                    buf.extend_from_slice(b":");
+                    let mut itoa_buf = itoa::Buffer::new();
+                    buf.extend_from_slice(itoa_buf.format(ttl).as_bytes());
+                    buf.extend_from_slice(b"\r\n");
+                }
             }
-        },
+        }
         ParsedCommand::Expire { key, seconds } => {
-            match engine.expire(std::str::from_utf8(key).unwrap_or(""), seconds) {
+            let Some(key) = key_str(key, buf) else {
+                return;
+            };
+            match engine.expire(key, seconds) {
                 true => buf.extend_from_slice(b":1\r\n"),
                 false => buf.extend_from_slice(b":0\r\n"),
             }
@@ -180,9 +219,14 @@ pub fn dispatch_borrowed_to_buffer(
             }
         }
         ParsedCommand::Mget { keys } => {
+            let keys: Result<Vec<_>, _> = keys.iter().map(|key| std::str::from_utf8(key)).collect();
+            let Ok(keys) = keys else {
+                invalid_key_error(buf);
+                return;
+            };
             let mut values = Vec::with_capacity(keys.len());
             for key in keys {
-                match engine.get(std::str::from_utf8(key).unwrap_or("")) {
+                match engine.get(key) {
                     Ok(Some(entry)) => values.push(Some(entry.data)),
                     _ => values.push(None),
                 }
@@ -220,8 +264,15 @@ pub fn dispatch_borrowed_to_buffer(
             }
         }
         ParsedCommand::Mset { pairs } => {
-            for (key, value) in pairs {
-                let key_str = std::str::from_utf8(key).unwrap_or("");
+            let keys: Result<Vec<_>, _> = pairs
+                .iter()
+                .map(|(key, _)| std::str::from_utf8(key))
+                .collect();
+            let Ok(keys) = keys else {
+                invalid_key_error(buf);
+                return;
+            };
+            for ((_, value), key_str) in pairs.iter().zip(keys) {
                 let entry =
                     crate::domain::value::ValueEntry::new(bytes::Bytes::copy_from_slice(value));
                 let _ = engine.set(key_str.into(), entry);

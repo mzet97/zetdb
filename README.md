@@ -215,6 +215,26 @@ cargo run --release --bin redis_compare -- --target zetdb --port 6379 --format t
 cargo run --release --bin redis_compare -- --target redis --port 6380 --format json
 ```
 
+### Carga TCP/RESP com k6
+
+Build o k6 com versões fixas do motor e da extensão TCP para manter os resultados reproduzíveis:
+
+```bash
+docker run --rm -u "$(id -u):$(id -g)" \
+  -v "$PWD/target:/xk6" -w /xk6 grafana/xk6 \
+  build v2.4.0 --with github.com/grafana/xk6-tcp@v0.3.1 --output /xk6/k6-zetdb
+
+# Terminal 1: use a temporary snapshot path so the benchmark does not touch project data
+cargo run --release -- --port 6379 --write-timeout-secs 0 \
+  --snapshot-path /tmp/zetdb-k6.zdb --snapshot-interval-secs 0
+
+# Terminal 2
+./target/k6-zetdb run benchmarks/zetdb_tcp.js
+VUS=4 ITERATIONS=200 ./target/k6-zetdb run benchmarks/zetdb_tcp.js
+```
+
+O relatório mostra throughput, latências p50/p95 e respostas inválidas. Esses resultados são informativos e não bloqueiam merges.
+
 ## Licenca
 
 Este projeto esta licenciado sob a [Licenca MIT](LICENSE).
