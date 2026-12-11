@@ -238,13 +238,23 @@ Os resultados estão em [benchmarks/results/2026-12-11-wsl-k6-five-million.md](b
 
 ### Saturação RESP com gerador Rust
 
-Para medir throughput RESP sem o custo do k6, execute:
+Para medir throughput RESP com o gerador Rust nativo, sem k6, execute:
 
 ```bash
 cargo run --release --bin resp_pipeline
 ```
 
-O benchmark inicia uma instância temporária da ZetDB, percorre operações e tamanhos de lote concorrentes e valida todas as respostas. O maior throughput medido no WSL está em [benchmarks/results/2026-12-11-wsl-max-resp-throughput.md](benchmarks/results/2026-12-11-wsl-max-resp-throughput.md).
+O benchmark inicia uma instância temporária da ZetDB, percorre operações e tamanhos de lote concorrentes e valida todas as respostas. Amostras de 2 segundos no WSL, usando lotes de 500 comandos, mediram:
+
+| Operação | Máximo medido | Clientes | Erros |
+|---|---:|---:|---:|
+| PING | 16,61 milhões ops/s | 256 | 0 |
+| SET | 5,04 milhões ops/s | 32 | 0 |
+| GET | 6,69 milhões ops/s | 32 | 0 |
+| DEL | 8,33 milhões ops/s | 256 | 0 |
+| INCR | 4,81 milhões ops/s | 16 | 0 |
+
+Esses valores são máximos observados nos parâmetros testados, não limites teóricos. DEL usa um conjunto compartilhado de 100 mil chaves, então a maioria das exclusões concorrentes acaba sendo de chaves ausentes. Detalhes e limitações estão em [benchmarks/results/2026-12-11-wsl-max-resp-throughput.md](benchmarks/results/2026-12-11-wsl-max-resp-throughput.md).
 
 ## Licenca
 
