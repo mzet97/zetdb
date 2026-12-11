@@ -75,7 +75,6 @@ jobs:
     timeout-minutes: 25
     permissions:
       contents: read
-      security-events: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -93,16 +92,9 @@ jobs:
           scan-ref: .
           skip-dirs: target
           scanners: vuln,secret,misconfig
-          format: sarif
-          output: trivy-results.sarif
           severity: CRITICAL,HIGH
           exit-code: '1'
           version: v0.77.0
-      - name: Upload Trivy results
-        if: always()
-        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4
-        with:
-          sarif_file: trivy-results.sarif
       - name: actionlint
         uses: rhysd/actionlint@914e7df21a07ef503a81201c76d2b11c789d3fca # v1.7.12
         with:
