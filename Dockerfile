@@ -15,15 +15,13 @@ RUN mkdir -p src/bin && echo "fn main() {}" > src/main.rs && \
 # Build actual binary
 COPY . .
 RUN touch src/main.rs src/lib.rs && cargo build --release
+RUN mkdir -p /data && chown 65532:65532 /data
 
 # --- Stage 2: Runtime ---
-FROM debian:bookworm-slim
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates && rm -rf /var/lib/apt/lists/* && \
-    mkdir -p /data && chown 65532:65532 /data
+FROM gcr.io/distroless/cc-debian13:nonroot
 
 COPY --from=builder /usr/src/zetdb/target/release/zetdb /usr/local/bin/zetdb
+COPY --from=builder --chown=65532:65532 /data /data
 
 EXPOSE 6379
 VOLUME ["/data"]

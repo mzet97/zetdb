@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-11
+
+### Fixed
+
+- Check out the validated tag source before generating GitHub release notes.
+- Use a minimal distroless Debian 13 runtime image to reduce inherited OS vulnerabilities.
+
 ## [0.2.2] - 2026-12-11
 
 ### Added
