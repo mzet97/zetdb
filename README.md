@@ -4,12 +4,17 @@ Banco de dados in-memory estilo Redis, implementado em Rust com foco em **alta c
 
 ## Performance
 
-| Benchmark | ZetDB (WSL) | Redis (WSL) | ZetDB (Windows) |
-|---|---|---|---|
-| SET peak | **7.63M ops/s** | 1.16M ops/s | 688K ops/s |
-| GET peak | **12.16M ops/s** | 2.74M ops/s | 708K ops/s |
+Maximum observed WSL throughput using the Rust-native RESP pipeline benchmark. Each sample ran for 2 seconds and validated every response.
 
-> Benchmark: pipeline mode, 5s/test, RESP protocol. Veja [report.html](docs/benchmarks/report.html) para graficos completos.
+| Operation | Throughput | Clients | Pipeline batch | Errors |
+|---|---:|---:|---:|---:|
+| PING | **16.61M ops/s** | 256 | 500 | 0 |
+| SET | **5.04M ops/s** | 32 | 500 | 0 |
+| GET | **6.69M ops/s** | 32 | 500 | 0 |
+| DEL | **8.33M ops/s** | 256 | 500 | 0 |
+| INCR | **4.81M ops/s** | 16 | 500 | 0 |
+
+These are maxima in the tested matrix, not theoretical limits or a Redis comparison. DEL uses a shared 100,000-key ring, so concurrent requests mostly delete keys that are already absent. See the [full WSL report](benchmarks/results/2026-12-11-wsl-max-resp-throughput.md) for methodology and workload details.
 
 ## Visao Geral
 
